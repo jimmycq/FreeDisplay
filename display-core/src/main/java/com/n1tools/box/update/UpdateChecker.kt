@@ -186,7 +186,7 @@ object UpdateChecker {
             append(release.changelog.ifBlank { "包含稳定性增强、手势触控优化与性能提升。" })
         }.toString()
 
-        com.n1tools.box.ui.glass.GlassUiHelper.createGlassMessageDialog(
+        val updateDialog = com.n1tools.box.ui.glass.GlassUiHelper.createGlassMessageDialog(
             context = activity,
             title = "🚀 发现新版本更新",
             message = msg,
@@ -204,7 +204,8 @@ object UpdateChecker {
                 openUrlInBrowser(activity, release.releaseUrl)
             },
             negativeText = "稍后"
-        ).show()
+        )
+        showManagedDialogOrShow(activity, updateDialog)
     }
 
     private fun openUrlInBrowser(activity: Activity, url: String) {
@@ -268,7 +269,7 @@ object UpdateChecker {
             },
             cancelable = false
         )
-        progressDialog.show()
+        showManagedDialogOrShow(activity, progressDialog)
 
         executor.execute {
             val updateDir = java.io.File(activity.cacheDir, "update").apply { mkdirs() }
@@ -308,7 +309,7 @@ object UpdateChecker {
                     return@runOnUiThread
                 }
 
-                installDownloadedApk(activity, apkFile)
+                installDownloadedApk(activity, apkFile, tagName)
             }
         }
     }
@@ -367,65 +368,321 @@ object UpdateChecker {
         return false
     }
 
-    private fun installDownloadedApk(activity: Activity, apkFile: java.io.File) {
-        // 1. Try silent root install first (e.g. Nokia N1)
+    private fun installDownloadedApk(activity: Activity, apkFile: java.io.File, tagName: String) {
         executor.execute {
+            // 确保源 APK 文件具有全局可读权限
+            apkFile.setReadable(true, false)
+
+            val safeSrcPath = apkFile.absolutePath.replace("'", "'\\''")
+            val targetComponent = try {
+                activity.componentName.flattenToShortString()
+            } catch (_: Exception) {
+                "${activity.packageName}/com.n1tools.box.ui.AirPlayDisplayActivity"
+            }
+
+            // 1. 优先尝试 Silent Root 静默安装（针对 Nokia N1 等已 Root 设备）
+            // 修复关键问题：直接 pm install -r app 私有缓存目录会被 system_server(uid 1000) 报 INSTALL_FAILED_INVALID_URI
+            // 标准方案：通过 su 将 APK 拷贝至系统公共暂存目录 /data/local/tmp，赋权 644 后执行 pm install -r，并在完成后拉起新版本
             val rootInstalled = try {
-                val proc = ProcessBuilder("su", "-c", "pm install -r ${apkFile.absolutePath}")
+                val stagingApk = "/data/local/tmp/freedisplay_update.apk"
+                // 先将安装包安全拷贝至 /data/local/tmp 公共 staging 目录并赋予全局可读权限
+                val prepareProc = ProcessBuilder("su", "-c", "cp '$safeSrcPath' '$stagingApk' && chmod 644 '$stagingApk'")
                     .redirectErrorStream(true)
                     .start()
-                val out = proc.inputStream.bufferedReader().readText()
-                val code = proc.waitFor()
-                code == 0 && out.contains("Success", ignoreCase = true)
-            } catch (_: Exception) {
+                val prepareCode = prepareProc.waitFor()
+                if (prepareCode == 0) {
+                    // 在后台脱离进程组执行 pm install -r，并在成功后自动拉起新版本（避免 PMS 杀死当前主进程时连带终止重启动作）
+                    val installCmd = "sh -c \"(pm install -r '$stagingApk' && am start -n $targetComponent; rm -f '$stagingApk') >/dev/null 2>&1 &\""
+                    val installProc = ProcessBuilder("su", "-c", installCmd)
+                        .redirectErrorStream(true)
+                        .start()
+                    val installCode = installProc.waitFor()
+                    installCode == 0
+                } else {
+                    false
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Root install failed: ${e.message}")
                 false
             }
+
             if (rootInstalled) {
                 activity.runOnUiThread {
-                    Toast.makeText(activity, "更新安装成功，请重新打开应用", Toast.LENGTH_LONG).show()
+                    Toast.makeText(activity, "⚡ 更新安装成功，正在启动新版本...", Toast.LENGTH_LONG).show()
                 }
                 return@execute
             }
 
-            // 2. Fallback to standard Android FileProvider installer UI
+            // 2. 兜底方案（用户指定要求）：若自动静默安装失败，将 APK 另存至公共 Download 目录并提示用户手动自行安装
+            val downloadApk = copyApkToDownload(activity, apkFile, tagName) ?: apkFile
+            downloadApk.setReadable(true, false)
+
             activity.runOnUiThread {
-                if (activity.isFinishing) return@runOnUiThread
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
-                    !activity.packageManager.canRequestPackageInstalls()
-                ) {
-                    Toast.makeText(
-                        activity,
-                        "请开启「允许安装未知应用」权限后再次点击安装",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    try {
-                        val settingsIntent = Intent(
-                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:${activity.packageName}")
-                        ).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                tryInstallApkWithPermissionCheck(activity, downloadApk, tagName)
+            }
+        }
+    }
+
+    private fun tryInstallApkWithPermissionCheck(activity: Activity, apkFile: java.io.File, tagName: String) {
+        if (activity.isFinishing) return
+
+        // Android 8.0+ 未知应用来源权限检查与自动跳转
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            !activity.packageManager.canRequestPackageInstalls()
+        ) {
+            Toast.makeText(
+                activity,
+                "请开启「允许安装未知应用」权限，返回后将自动继续安装",
+                Toast.LENGTH_LONG
+            ).show()
+
+            // 监听应用返回前台生命周期：用户开启权限返回后，自动再次拉起安装进程
+            val app = activity.application
+            val callback = object : android.app.Application.ActivityLifecycleCallbacks {
+                override fun onActivityResumed(resumedActivity: Activity) {
+                    if (resumedActivity !== activity) return
+                    app.unregisterActivityLifecycleCallbacks(this)
+
+                    // 检查权限是否已开启
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                        resumedActivity.packageManager.canRequestPackageInstalls()
+                    ) {
+                        Toast.makeText(resumedActivity, "⚡ 权限已开启，正在启动安装...", Toast.LENGTH_SHORT).show()
+                        val launched = launchPackageInstaller(resumedActivity, apkFile)
+                        if (!launched) {
+                            showManualInstallDialog(resumedActivity, apkFile, tagName)
                         }
-                        activity.startActivity(settingsIntent)
-                    } catch (_: Exception) {}
-                    return@runOnUiThread
+                    } else {
+                        // 若未开启权限直接返回，展示手动安装兜底对话框
+                        showManualInstallDialog(resumedActivity, apkFile, tagName)
+                    }
                 }
 
+                override fun onActivityCreated(act: Activity, savedInstanceState: android.os.Bundle?) {}
+                override fun onActivityStarted(act: Activity) {}
+                override fun onActivityPaused(act: Activity) {}
+                override fun onActivityStopped(act: Activity) {}
+                override fun onActivitySaveInstanceState(act: Activity, outState: android.os.Bundle) {}
+                override fun onActivityDestroyed(destroyedAct: Activity) {
+                    if (destroyedAct === activity) {
+                        app.unregisterActivityLifecycleCallbacks(this)
+                    }
+                }
+            }
+            app.registerActivityLifecycleCallbacks(callback)
+
+            try {
+                val settingsIntent = Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${activity.packageName}")
+                )
+                activity.startActivity(settingsIntent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to launch ACTION_MANAGE_UNKNOWN_APP_SOURCES, falling back to security settings: ${e.message}")
                 try {
+                    val fallbackIntent = Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)
+                    activity.startActivity(fallbackIntent)
+                } catch (_: Exception) {
+                    showManualInstallDialog(activity, apkFile, tagName)
+                }
+            }
+            return
+        }
+
+        // 权限具备，直接尝试调起系统安装器
+        val launched = launchPackageInstaller(activity, apkFile)
+        if (!launched) {
+            showManualInstallDialog(activity, apkFile, tagName)
+        }
+    }
+
+    private fun launchPackageInstaller(activity: Activity, apkFile: java.io.File): Boolean {
+        return try {
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
                     val apkUri = androidx.core.content.FileProvider.getUriForFile(
                         activity,
                         "${activity.packageName}.fileprovider",
                         apkFile
                     )
-                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(apkUri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    activity.startActivity(installIntent)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to launch APK installer", e)
-                    Toast.makeText(activity, "调起安装器失败: ${e.message}", Toast.LENGTH_LONG).show()
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } else {
+                    apkFile.setReadable(true, false)
+                    setDataAndType(Uri.fromFile(apkFile), "application/vnd.android.package-archive")
                 }
             }
+            activity.startActivity(installIntent)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to launch package installer", e)
+            false
         }
+    }
+
+    private fun copyApkToDownload(context: Context, srcFile: java.io.File, tagName: String): java.io.File? {
+        val fileName = if (tagName.startsWith("FreeDisplay", ignoreCase = true)) {
+            if (tagName.endsWith(".apk", ignoreCase = true)) tagName else "$tagName.apk"
+        } else {
+            "FreeDisplay-$tagName.apk"
+        }
+
+        // 1. 标准公共 Downloads 目录 (/sdcard/Download)
+        try {
+            val downloadDir = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS
+            )
+            if (!downloadDir.exists()) {
+                downloadDir.mkdirs()
+            }
+            val destFile = java.io.File(downloadDir, fileName)
+            if (destFile.exists()) {
+                destFile.delete()
+            }
+            srcFile.inputStream().use { input ->
+                java.io.FileOutputStream(destFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            destFile.setReadable(true, false)
+            if (destFile.exists() && destFile.length() > 0L) {
+                scanMediaFile(context, destFile)
+                return destFile
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Standard copy to Download directory failed: ${e.message}")
+        }
+
+        // 2. 若标准写入失败（例如部分 ROM 存储挂载或权限问题），尝试 su root 拷贝
+        try {
+            val downloadDir = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS
+            )
+            val destFile = java.io.File(downloadDir, fileName)
+            val safeSrc = srcFile.absolutePath.replace("'", "'\\''")
+            val safeDest = destFile.absolutePath.replace("'", "'\\''")
+            val proc = ProcessBuilder("su", "-c", "mkdir -p '$downloadDir' && cp '$safeSrc' '$safeDest' && chmod 666 '$safeDest'")
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor()
+            destFile.setReadable(true, false)
+            if (destFile.exists() && destFile.length() > 0L) {
+                scanMediaFile(context, destFile)
+                return destFile
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Root copy to Download failed: ${e.message}")
+        }
+
+        // 3. 兜底写入外部专属目录
+        try {
+            val extDir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+            if (extDir != null) {
+                if (!extDir.exists()) extDir.mkdirs()
+                val destFile = java.io.File(extDir, fileName)
+                if (destFile.exists()) destFile.delete()
+                srcFile.inputStream().use { input ->
+                    java.io.FileOutputStream(destFile).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                destFile.setReadable(true, false)
+                if (destFile.exists() && destFile.length() > 0L) {
+                    scanMediaFile(context, destFile)
+                    return destFile
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "External files copy failed: ${e.message}")
+        }
+
+        return null
+    }
+
+    private fun scanMediaFile(context: Context, file: java.io.File) {
+        try {
+            android.media.MediaScannerConnection.scanFile(
+                context,
+                arrayOf(file.absolutePath),
+                arrayOf("application/vnd.android.package-archive"),
+                null
+            )
+        } catch (_: Exception) {}
+    }
+
+    private fun showManualInstallDialog(activity: Activity, apkFile: java.io.File, tagName: String) {
+        val displayPath = if (apkFile.absolutePath.contains("/Download/")) {
+            "📁 系统下载目录：Download/${apkFile.name}\n(完整路径: ${apkFile.absolutePath})"
+        } else {
+            "📁 文件路径：${apkFile.absolutePath}"
+        }
+
+        val msg = StringBuilder().apply {
+            append("自动静默安装未能完成，更新安装包已另存至：\n\n")
+            append(displayPath)
+            append("\n\n建议您通过下方操作手动调起系统安装器，或直接打开系统「文件管理」/「下载」点击该安装包完成更新。")
+        }.toString()
+
+        val fallbackDialog = com.n1tools.box.ui.glass.GlassUiHelper.createGlassMessageDialog(
+            context = activity,
+            title = "📦 更新包已另存至 Download ($tagName)",
+            message = msg,
+            positiveText = "⚡ 立即安装",
+            onPositive = {
+                tryInstallApkWithPermissionCheck(activity, apkFile, tagName)
+            },
+            neutralText = "📂 打开下载目录",
+            onNeutral = {
+                openDownloadsFolder(activity)
+            },
+            negativeText = "稍后"
+        )
+        showManagedDialogOrShow(activity, fallbackDialog)
+    }
+
+    private fun showManagedDialogOrShow(activity: Activity, dialog: android.app.AlertDialog) {
+        if (activity is com.n1tools.box.ui.AirPlayDisplayActivity) {
+            activity.showManagedDialog(dialog)
+        } else {
+            dialog.show()
+        }
+    }
+
+    private fun openDownloadsFolder(activity: Activity) {
+        try {
+            val intent = Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(intent)
+            return
+        } catch (_: Exception) {}
+
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse("content://downloads/my_downloads"), "*/*")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(intent)
+            return
+        } catch (_: Exception) {}
+
+        try {
+            val intent = activity.packageManager.getLaunchIntentForPackage("com.android.providers.downloads.ui")
+            if (intent != null) {
+                activity.startActivity(intent)
+                return
+            }
+        } catch (_: Exception) {}
+
+        try {
+            val intent = activity.packageManager.getLaunchIntentForPackage("com.android.documentsui")
+            if (intent != null) {
+                activity.startActivity(intent)
+                return
+            }
+        } catch (_: Exception) {}
+
+        Toast.makeText(activity, "请打开系统的「文件管理」或「下载」应用查看安装包", Toast.LENGTH_LONG).show()
     }
 }

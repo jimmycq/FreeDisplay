@@ -3,4 +3,5 @@
     <cache-path name="shared_apk" path="shared_apk/" />
     <cache-path name="cache" path="." />
     <external-cache-path name="ext_cache" path="." />
+    <external-path name="external_files" path="." />
 </paths>

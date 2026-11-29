@@ -1,3 +1,8 @@
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
@@ -7,10 +12,19 @@ android {
     namespace = "com.n1tools.display"
     compileSdk = 34
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         minSdk = 21
         consumerProguardFiles("consumer-rules.pro")
         vectorDrawables.useSupportLibrary = true
+
+        val buildDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("GMT+8")
+        }.format(Date())
+        buildConfigField("String", "BUILD_DATE", "\"$buildDate\"")
     }
 
     compileOptions {

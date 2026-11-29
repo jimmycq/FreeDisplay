@@ -244,8 +244,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         mWaitingOverlay = findViewById(R.id.waitingOverlay)
         mWaitingOverlay.setOnClickListener {
-            // 轻触卡片直接隐藏，避免任何情况下卡片遮挡画面
-            mWaitingOverlay.visibility = View.GONE
+            // 待机信息卡片保持常驻展示，点击卡片自身不隐藏，仅刷新控制栏计时
             scheduleAutoHideControls(5000L)
         }
         mTvAirPlayStatus = findViewById(R.id.tvAirPlayStatus)
@@ -335,6 +334,12 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         findViewById<TextView?>(R.id.btnStandbyFeedback)?.setOnClickListener {
             openFeedbackUrl()
+        }
+        findViewById<TextView?>(R.id.btnSwitchNetworkMode)?.setOnClickListener {
+            showHotspotGuideDialog()
+        }
+        findViewById<TextView?>(R.id.btnStandbyQrCode)?.setOnClickListener {
+            showHotspotGuideDialog()
         }
         mBtnRenameDevice.setOnClickListener {
             scheduleAutoHideControls(5000L)
@@ -686,12 +691,24 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hideControlsHandler.postDelayed(hideControlsRunnable, delayMs)
     }
 
-    private fun collapseControlsToDrawer() {
+    fun collapseControlsToDrawer(immediate: Boolean = false) {
         if (!isRunning || isFinishing) return
         if (layoutControlCard.visibility != View.VISIBLE) return
 
         layoutControlCard.animate().cancel()
         btnOpenDrawer.animate().cancel()
+
+        if (immediate) {
+            layoutControlCard.visibility = View.GONE
+            layoutControlCard.alpha = 1f
+            layoutControlCard.translationY = 0f
+
+            btnOpenDrawer.visibility = View.VISIBLE
+            btnOpenDrawer.alpha = 1f
+            btnOpenDrawer.translationY = 0f
+            updateWaitingOverlayVisibility()
+            return
+        }
 
         layoutControlCard.animate()
             .alpha(0f)
@@ -711,12 +728,17 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     .translationY(0f)
                     .setDuration(220)
                     .start()
+                updateWaitingOverlayVisibility()
             }
             .start()
     }
 
     private fun expandControlsFromDrawer() {
         if (!isRunning || isFinishing) return
+        // 若当前有模态弹窗或设备切换面板正在展示，禁止展开控制中心，保持单层专注
+        if (activeDialogCount > 0 || (::layoutSwitchDeviceOverlay.isInitialized && layoutSwitchDeviceOverlay.visibility == View.VISIBLE)) {
+            return
+        }
         hideControlsHandler.removeCallbacks(hideControlsRunnable)
 
         if (layoutControlCard.visibility == View.VISIBLE && layoutControlCard.alpha > 0.8f) {
@@ -799,6 +821,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         layoutControlCard.visibility = View.VISIBLE
         layoutControlCard.alpha = 0f
         layoutControlCard.translationY = -15f
+        updateWaitingOverlayVisibility()
         layoutControlCard.animate()
             .alpha(1f)
             .translationY(0f)
@@ -1567,10 +1590,30 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
             "1.1.0"
         }
 
+        val appBuildDate = try {
+            val date = com.n1tools.display.BuildConfig.BUILD_DATE
+            if (!date.isNullOrBlank()) date else null
+        } catch (_: Throwable) {
+            null
+        } ?: try {
+            val lastUpdate = packageManager.getPackageInfo(packageName, 0).lastUpdateTime
+            if (lastUpdate > 0) {
+                java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()).format(java.util.Date(lastUpdate))
+            } else ""
+        } catch (_: Exception) {
+            ""
+        }
+
+        val versionTitle = if (appBuildDate.isNotBlank()) {
+            "📅 版本与产品定位 · v$appVersionName ($appBuildDate)"
+        } else {
+            "📅 版本与产品定位 · v$appVersionName"
+        }
+
         // 1. 版本与产品定位卡
         infoColumn.addView(
             buildGlassSectionCard(
-                title = "📅 版本与产品定位 · v$appVersionName (2026-11-26)",
+                title = versionTitle,
                 body = "Free Display 是一款通用、轻量级、低延迟的开源无线显示接收端软件。\n" +
                     "通过深度优化硬件解码管线、Wi-Fi Direct P2P 直连与流媒体解包协议，将闲置 Android 手机、平板及显示终端转变为专业级无线副屏。"
             )
@@ -1713,25 +1756,47 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private var currentActiveDialog: android.app.AlertDialog? = null
+
     private fun updateWaitingOverlayVisibility() {
         if (!::mWaitingOverlay.isInitialized) return
         val switchOverlayVisible = ::layoutSwitchDeviceOverlay.isInitialized &&
             layoutSwitchDeviceOverlay.visibility == View.VISIBLE
+        val controlsExpanded = ::layoutControlCard.isInitialized &&
+            layoutControlCard.visibility == View.VISIBLE
         val shouldShow = activeSource == DisplaySource.NONE &&
             !isCleanStandby &&
             activeDialogCount == 0 &&
-            !switchOverlayVisible
+            !switchOverlayVisible &&
+            !controlsExpanded
         mWaitingOverlay.visibility = if (shouldShow) View.VISIBLE else View.GONE
     }
 
-    private fun showManagedDialog(
+    fun showManagedDialog(
         dialog: android.app.AlertDialog,
         onDismissExtra: (() -> Unit)? = null
     ): android.app.AlertDialog {
-        activeDialogCount++
+        // 1. 若当前已有弹窗正在展示，先安全关闭旧弹窗，确保屏幕上绝不叠层
+        try {
+            val oldDialog = currentActiveDialog
+            if (oldDialog != null && oldDialog.isShowing && oldDialog !== dialog) {
+                currentActiveDialog = null
+                oldDialog.dismiss()
+            }
+        } catch (_: Exception) {}
+
+        // 2. 任何弹窗展示前，立即同步收起控制中心面板，避免控制中心悬浮在弹窗背后
+        collapseControlsToDrawer(immediate = true)
+
+        currentActiveDialog = dialog
+        activeDialogCount = 1
         updateWaitingOverlayVisibility()
+
         dialog.setOnDismissListener {
-            activeDialogCount = (activeDialogCount - 1).coerceAtLeast(0)
+            if (currentActiveDialog === dialog) {
+                currentActiveDialog = null
+                activeDialogCount = 0
+            }
             onDismissExtra?.invoke()
             updateWaitingOverlayVisibility()
         }
@@ -2391,7 +2456,15 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (layoutSwitchDeviceOverlay.visibility == View.VISIBLE) {
                 return@runOnUiThread
             }
-            // 确保不被等待引导页遮挡
+            // 确保屏幕单层交互：关闭任何当前活跃弹窗并立即收起控制中心面板
+            try {
+                val oldDialog = currentActiveDialog
+                if (oldDialog != null && oldDialog.isShowing) {
+                    currentActiveDialog = null
+                    oldDialog.dismiss()
+                }
+            } catch (_: Exception) {}
+            collapseControlsToDrawer(immediate = true)
             mWaitingOverlay.visibility = View.GONE
 
             fun dismiss() {
