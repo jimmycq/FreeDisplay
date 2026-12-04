@@ -44,6 +44,7 @@ class AdbInputController(
     @Volatile
     private var lastAttemptMs: Long = 0L
     var onStateChanged: ((ConnectionState) -> Unit)? = null
+    var onViewportChanged: (() -> Unit)? = null
     @Volatile
     var sourceWidth: Int = 0
         private set
@@ -247,13 +248,24 @@ class AdbInputController(
         }
     }
 
+    private fun viewportSignature(): String =
+        "$hasExternalViewport|$viewportDisplayId|$viewportLogicalWidth|$viewportLogicalHeight|" +
+            "$viewportPhysicalLeft|$viewportPhysicalTop|$viewportPhysicalRight|$viewportPhysicalBottom|" +
+            "$viewportDeviceWidth|$viewportDeviceHeight|$sourceDisplayId|$sourceWidth|$sourceHeight"
+
     private fun refreshSourceDisplayConfig() {
         if (!isDeviceOnline() && !waitForOnline()) {
             connected = false
             return
         }
+        val prevSignature = viewportSignature()
         val hasExternalDisplay = readExternalDisplayConfig()
         readDefaultDisplaySize(keepExternalSize = hasExternalDisplay)
+        if (viewportSignature() != prevSignature) {
+            mainHandler.post {
+                onViewportChanged?.invoke()
+            }
+        }
     }
 
     private fun readExternalDisplayConfig(): Boolean {

@@ -18,7 +18,8 @@ class MiracastServer(
     private val onDeviceNameDetected: ((String) -> Unit)? = null,
     private val onConnectionStateChanged: (Boolean) -> Unit,
     private val onFirstFrameReceived: (() -> Unit)? = null,
-    private val onSourceHostDetected: ((String) -> Unit)? = null
+    private val onSourceHostDetected: ((String) -> Unit)? = null,
+    private val onVideoPacket: ((com.n1tools.box.airplay.model.NALPacket) -> Unit)? = null
 ) {
 
     companion object {
@@ -113,7 +114,8 @@ class MiracastServer(
             audioPlayerProvider = { getAudioPlayer() },
             isAudioEnabled = audioEnabledProvider,
             isVideoAllowed = isVideoAllowedProvider,
-            onFirstFrame = onFirstFrameReceived
+            onFirstFrame = onFirstFrameReceived,
+            onVideoPacket = onVideoPacket
         ).apply {
             start()
         }
@@ -133,7 +135,11 @@ class MiracastServer(
                 Log.i(TAG, "Wi-Fi Direct Disconnected")
                 onConnectionStateChanged(false)
             },
-            onDeviceNameDetected = onDeviceNameDetected
+            onDeviceNameDetected = onDeviceNameDetected,
+            onStaleGroupDetected = {
+                Log.w(TAG, "Stale P2P group detected on startup; suspending RTP briefly for clean renegotiation")
+                tsReceiver?.suspend(1500L)
+            }
         ).apply {
             start()
         }

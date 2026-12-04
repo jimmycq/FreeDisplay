@@ -6,11 +6,13 @@ import android.content.Intent
 import android.net.Uri
 import android.content.DialogInterface
 import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.util.Log
 import android.view.MotionEvent
-import android.view.SurfaceHolder
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
@@ -37,7 +39,7 @@ import java.net.NetworkInterface
 import java.util.LinkedList
 import kotlin.concurrent.thread
 
-class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
+class AirPlayDisplayActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
 
     companion object {
         private const val TAG = "AirPlayDisplay"
@@ -97,8 +99,10 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private var airPlayServer: AirPlayServer? = null
     private var miracastServer: com.n1tools.box.miracast.MiracastServer? = null
+    @Volatile
     private var mVideoPlayer: VideoPlayer? = null
     private var mAudioPlayer: AudioPlayer? = null
+    private val videoLock = Any()
     private val mVideoCacheList = LinkedList<NALPacket>()
     @Volatile
     private var cachedCodecConfig: NALPacket? = null
@@ -124,7 +128,9 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
     private val bgExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile
     private var hasReceivedFrame = false
+    private var activeRenderSurface: Surface? = null
     private var isAntiInterferenceEnabled = true
     private var hasDisconnectedWifi = false
     private var currentScaleMode = PlaySurfaceView.SCALE_FIT
@@ -148,6 +154,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var adbDownSourceX = 0
     private var adbDownSourceY = 0
     private var adbLongPressHandled = false
+    private var adbTouchActive = false
     private val adbLongPressRunnable = Runnable {
         if (!adbLongPressHandled) {
             adbLongPressHandled = true
@@ -189,6 +196,9 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
                 uiUpdateHandler.postDelayed(this, 3000)
+                if (activeSource == DisplaySource.HUAWEI && hasReceivedFrame && miracastServer?.isWindowsSource != true) {
+                    adbInputController?.refreshIfStale(2500L)
+                }
             }
         }
     }
@@ -264,7 +274,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         mTvDisplayTitle = findViewById(R.id.tvDisplayTitle)
         mTvInstructionGuide = findViewById(R.id.tvInstructionGuide)
 
-        mSurfaceView.holder.addCallback(this)
+        mSurfaceView.surfaceTextureListener = this
         mBtnExit.setOnClickListener {
             scheduleAutoHideControls(10000L)
             showManagedDialog(
@@ -422,6 +432,10 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 else -> PlaySurfaceView.SCALE_FIT
             }
             mSurfaceView.setScaleMode(currentScaleMode)
+            if (activeSource == DisplaySource.HUAWEI && miracastServer?.isWindowsSource != true) {
+                adbInputController?.refreshIfStale(800L)
+            }
+            syncSurfaceContentBounds()
             prefs.edit().putInt("video_scale_mode", currentScaleMode).apply()
             updateScaleModeUi()
         }
@@ -465,13 +479,24 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         fun mapToSource(v: View, x: Float, y: Float): Pair<Int, Int> {
             val viewW = v.width.coerceAtLeast(1)
             val viewH = v.height.coerceAtLeast(1)
+            val mapped = mSurfaceView.mapTouchToVideoViewSpace(x, y)
+            val vx = mapped[0]
+            val vy = mapped[1]
             val controller = adbInputController
-            val sourceW = controller?.sourceWidth?.takeIf { it > 0 }
-                ?: mSurfaceView.getVideoWidth().toInt().coerceAtLeast(1)
-            val sourceH = controller?.sourceHeight?.takeIf { it > 0 }
-                ?: mSurfaceView.getVideoHeight().toInt().coerceAtLeast(1)
-            val sx = ((x / viewW) * sourceW).toInt().coerceIn(0, sourceW - 1)
-            val sy = ((y / viewH) * sourceH).toInt().coerceIn(0, sourceH - 1)
+            if (controller != null) {
+                return controller.mapTouchToSource(
+                    vx,
+                    vy,
+                    viewW,
+                    viewH,
+                    mSurfaceView.getVideoWidth().toInt(),
+                    mSurfaceView.getVideoHeight().toInt()
+                )
+            }
+            val sourceW = mSurfaceView.getVideoWidth().toInt().coerceAtLeast(1)
+            val sourceH = mSurfaceView.getVideoHeight().toInt().coerceAtLeast(1)
+            val sx = ((vx / viewW) * sourceW).toInt().coerceIn(0, sourceW - 1)
+            val sy = ((vy / viewH) * sourceH).toInt().coerceIn(0, sourceH - 1)
             return sx to sy
         }
 
@@ -487,8 +512,9 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val viewWidth = v.width
                     val viewHeight = v.height
                     if (viewWidth > 0 && viewHeight > 0) {
+                        val mapped = mSurfaceView.mapTouchToVideoViewSpace(event.x, event.y)
                         miracastServer?.sendTouchEvent(
-                            event.actionMasked, event.x, event.y, viewWidth, viewHeight,
+                            event.actionMasked, mapped[0], mapped[1], viewWidth, viewHeight,
                             mSurfaceView.getVideoWidth().toInt(), mSurfaceView.getVideoHeight().toInt()
                         )
                     }
@@ -506,6 +532,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (controller.isReady) {
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
+                            adbTouchActive = true
                             adbDownX = event.x
                             adbDownY = event.y
                             adbDownTime = System.currentTimeMillis()
@@ -524,7 +551,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             )
                         }
                         MotionEvent.ACTION_MOVE -> {
-                            if (!adbLongPressHandled) {
+                            if (adbTouchActive && !adbLongPressHandled) {
                                 val moveDist = Math.hypot(
                                     (event.x - adbDownX).toDouble(),
                                     (event.y - adbDownY).toDouble()
@@ -537,11 +564,16 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             }
                         }
                         MotionEvent.ACTION_CANCEL -> {
+                            adbTouchActive = false
                             uiUpdateHandler.removeCallbacks(adbLongPressRunnable)
                             adbLongPressHandled = false
                         }
                         MotionEvent.ACTION_UP -> {
                             uiUpdateHandler.removeCallbacks(adbLongPressRunnable)
+                            if (!adbTouchActive) {
+                                return@setOnTouchListener true
+                            }
+                            adbTouchActive = false
                             if (adbLongPressHandled) {
                                 adbLongPressHandled = false
                                 Log.i(TAG, "ADB long press double tap done")
@@ -564,8 +596,9 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val viewWidth = v.width
                     val viewHeight = v.height
                     if (viewWidth > 0 && viewHeight > 0) {
+                        val mapped = mSurfaceView.mapTouchToVideoViewSpace(event.x, event.y)
                         miracastServer?.sendTouchEvent(
-                            event.actionMasked, event.x, event.y, viewWidth, viewHeight,
+                            event.actionMasked, mapped[0], mapped[1], viewWidth, viewHeight,
                             mSurfaceView.getVideoWidth().toInt(), mSurfaceView.getVideoHeight().toInt()
                         )
                     }
@@ -706,14 +739,17 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
             btnOpenDrawer.visibility = View.VISIBLE
             btnOpenDrawer.alpha = 1f
             btnOpenDrawer.translationY = 0f
+            (btnOpenDrawer.parent as? View)?.let {
+                it.requestLayout()
+                it.invalidate()
+            }
             updateWaitingOverlayVisibility()
             return
         }
 
         layoutControlCard.animate()
             .alpha(0f)
-            .translationY(-15f)
-            .setDuration(220)
+            .setDuration(180)
             .withEndAction {
                 if (!isRunning || isFinishing) return@withEndAction
                 layoutControlCard.visibility = View.GONE
@@ -722,11 +758,23 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                 btnOpenDrawer.visibility = View.VISIBLE
                 btnOpenDrawer.alpha = 0f
-                btnOpenDrawer.translationY = -15f
+                btnOpenDrawer.translationY = 0f
+                (btnOpenDrawer.parent as? View)?.let {
+                    it.requestLayout()
+                    it.invalidate()
+                }
                 btnOpenDrawer.animate()
                     .alpha(1f)
-                    .translationY(0f)
-                    .setDuration(220)
+                    .setDuration(180)
+                    .withEndAction {
+                        if (!isRunning || isFinishing) return@withEndAction
+                        btnOpenDrawer.requestLayout()
+                        btnOpenDrawer.invalidate()
+                        (btnOpenDrawer.parent as? View)?.let {
+                            it.requestLayout()
+                            it.invalidate()
+                        }
+                    }
                     .start()
                 updateWaitingOverlayVisibility()
             }
@@ -752,8 +800,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (btnOpenDrawer.visibility == View.VISIBLE) {
             btnOpenDrawer.animate()
                 .alpha(0f)
-                .translationY(-15f)
-                .setDuration(180)
+                .setDuration(140)
                 .withEndAction {
                     if (!isRunning || isFinishing) return@withEndAction
                     btnOpenDrawer.visibility = View.GONE
@@ -820,15 +867,30 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun showControlCardAnimated() {
         layoutControlCard.visibility = View.VISIBLE
         layoutControlCard.alpha = 0f
-        layoutControlCard.translationY = -15f
+        layoutControlCard.translationY = 0f
+        (layoutControlsWrapperParentOrCard())?.let {
+            it.requestLayout()
+            it.invalidate()
+        }
         updateWaitingOverlayVisibility()
         layoutControlCard.animate()
             .alpha(1f)
-            .translationY(0f)
-            .setDuration(220)
+            .setDuration(180)
+            .withEndAction {
+                if (!isRunning || isFinishing) return@withEndAction
+                layoutControlCard.requestLayout()
+                layoutControlCard.invalidate()
+                (layoutControlsWrapperParentOrCard())?.let {
+                    it.requestLayout()
+                    it.invalidate()
+                }
+            }
             .start()
         scheduleAutoHideControls(5000L)
     }
+
+    private fun layoutControlsWrapperParentOrCard(): View? =
+        (layoutControlCard.parent as? View)?.parent as? View ?: layoutControlCard.parent as? View
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
@@ -868,8 +930,9 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val svW = mSurfaceView.width
             val svH = mSurfaceView.height
             if (svW > 0 && svH > 0 && svX >= 0 && svX <= svW && svY >= 0 && svY <= svH) {
+                val mapped = mSurfaceView.mapTouchToVideoViewSpace(svX, svY)
                 miracastServer?.sendTouchEvent(
-                    event.actionMasked, svX, svY, svW, svH,
+                    event.actionMasked, mapped[0], mapped[1], svW, svH,
                     mSurfaceView.getVideoWidth().toInt(), mSurfaceView.getVideoHeight().toInt()
                 )
                 return true
@@ -1027,6 +1090,8 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (!isConnected && activeSource == DisplaySource.HUAWEI) {
                             activeSource = DisplaySource.NONE
                             hasReceivedFrame = false
+                            clearVideoCaches()
+                            syncSurfaceContentBounds()
                             updateWaitingOverlayVisibility()
                             mTvAirPlayStatus.text = "等待设备连接中..."
                             miracastServer?.ensureDiscoverable()
@@ -1047,16 +1112,13 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             // Mac 正在投屏中，华为尝试投屏 -> 仅弹出确认提示，不抢占画面与解码器
                             showSwitchDeviceOverlay(requestFromMac = false)
                         } else {
-                            activeSource = DisplaySource.HUAWEI
-                            hasReceivedFrame = true
-                            mWaitingOverlay.visibility = View.GONE
-                            updateReverseTouchUi()
-                            // 华为/安卓首帧渲染时，立即预连接 ADB 输入控制器；Windows 走 UIBC 不连接 ADB
-                            if (miracastServer?.isWindowsSource != true && adbInputController == null) {
-                                val host = huaweiSourceHost ?: "192.168.49.1"
-                                attachAdbController(host, adbPort, forceReconnect = true)
-                                Log.i(TAG, "Pre-connected ADB input controller for Huawei source $host:$adbPort on first frame")
+                            if (activeSource != DisplaySource.HUAWEI) {
+                                clearVideoCaches()
                             }
+                            activeSource = DisplaySource.HUAWEI
+                            syncSurfaceContentBounds()
+                            mTvAirPlayStatus.text = "正在同步 $huaweiDeviceName 画面..."
+                            updateReverseTouchUi()
                         }
                     }
                 },
@@ -1064,6 +1126,15 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     if (miracastServer?.isWindowsSource != true && (huaweiSourceHost != host || adbInputController == null)) {
                         attachAdbController(host, adbPort, forceReconnect = true)
                         Log.i(TAG, "ADB input controller created for Huawei source $host:$adbPort")
+                    }
+                },
+                onVideoPacket = { packet ->
+                    if (activeSource == DisplaySource.MAC ||
+                        System.currentTimeMillis() < huaweiRejectedUntilMs
+                    ) {
+                        // Do not pollute active Mac session or cache rejected Huawei packets
+                    } else {
+                        enqueueVideoPacket(packet)
                     }
                 }
             ).apply {
@@ -1161,14 +1232,48 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return false
     }
 
+    @Synchronized
+    private fun clearVideoCaches() {
+        cachedCodecConfig = null
+        cachedIdrKeyframe = null
+        synchronized(videoLock) {
+            mVideoCacheList.clear()
+        }
+    }
+
+    private fun cacheGopPacketLocked(packet: NALPacket) {
+        if (hasIdrSlice(packet)) {
+            mVideoCacheList.clear()
+            mVideoCacheList.add(copyPacket(packet))
+        } else if (mVideoCacheList.isNotEmpty() && mVideoCacheList.size < 120) {
+            mVideoCacheList.add(copyPacket(packet))
+        }
+    }
+
+    private fun enqueueVideoPacket(packet: NALPacket) {
+        rememberCodecConfig(packet)
+        rememberIdrKeyframe(packet)
+        synchronized(videoLock) {
+            val player = mVideoPlayer
+            if (player != null) {
+                while (!mVideoCacheList.isEmpty()) {
+                    player.addPacker(mVideoCacheList.removeFirst())
+                }
+                player.addPacker(packet)
+            } else {
+                cacheGopPacketLocked(packet)
+            }
+        }
+    }
+
     private fun replayCachedCodecConfig(player: VideoPlayer?) {
         val config = cachedCodecConfigCopy() ?: return
         if (player != null) {
             player.addPacker(config)
         } else {
-            synchronized(mVideoCacheList) { mVideoCacheList.add(config) }
+            synchronized(videoLock) { mVideoCacheList.add(config) }
         }
-        Log.i(TAG, "Replayed cached AirPlay codec config after reset")
+        Log.i(TAG, "Replayed cached codec config after reset")
     }
 
     private fun replayCachedIdrKeyframe(player: VideoPlayer?) {
@@ -1176,9 +1281,9 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (player != null) {
             player.addPacker(idr)
         } else {
-            synchronized(mVideoCacheList) { mVideoCacheList.add(idr) }
+            synchronized(videoLock) { mVideoCacheList.add(idr) }
         }
-        Log.i(TAG, "Replayed cached AirPlay IDR keyframe after reset")
+        Log.i(TAG, "Replayed cached IDR keyframe after reset")
     }
 
     private val airplayDataConsumer = object : AirplayDataConsumer {
@@ -1218,27 +1323,13 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 return
             }
 
-            if (activeSource != DisplaySource.MAC) macSessionGeneration++
+            if (activeSource != DisplaySource.MAC) {
+                macSessionGeneration++
+                clearVideoCaches()
+            }
             activeSource = DisplaySource.MAC
 
-            if (!hasReceivedFrame) {
-                hasReceivedFrame = true
-                runOnUiThread {
-                    mWaitingOverlay.visibility = View.GONE
-                }
-            }
-
-            val player = mVideoPlayer
-            if (player != null) {
-                synchronized(mVideoCacheList) {
-                    while (!mVideoCacheList.isEmpty()) {
-                        player.addPacker(mVideoCacheList.removeFirst())
-                    }
-                }
-                player.addPacker(packet)
-            } else {
-                synchronized(mVideoCacheList) { mVideoCacheList.add(packet) }
-            }
+            enqueueVideoPacket(packet)
         }
 
         override fun onMirroringStarted() {
@@ -1264,6 +1355,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 runOnUiThread {
                     mWaitingOverlay.visibility = View.GONE
                     mSurfaceView.setMeasure(width, height)
+                    syncSurfaceContentBounds()
                 }
             }
         }
@@ -1321,6 +1413,8 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 activeSource = DisplaySource.NONE
                 hasReceivedFrame = false
+                clearVideoCaches()
+                syncSurfaceContentBounds()
                 updateWaitingOverlayVisibility()
                 updateReverseTouchUi()
                 mTvAirPlayStatus.text = "Mac 已断开连接，等待重新连接..."
@@ -1330,44 +1424,79 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        Log.i(TAG, "surfaceCreated")
-    }
-
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        Log.i(TAG, "surfaceChanged: ${width}x$height")
-        if (mVideoPlayer == null) {
-            val player = VideoPlayer(holder.surface, 1920, 1080).apply {
-                setOnVideoSizeChangedListener { w, h ->
-                    Log.i(TAG, "Video output size changed: ${w}x$h")
-                    runOnUiThread {
-                        mSurfaceView.setMeasure(w, h)
+    override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        Log.i(TAG, "onSurfaceTextureAvailable: ${width}x$height")
+        mSurfaceView.updateVideoTransform()
+        val surface = Surface(surfaceTexture)
+        synchronized(videoLock) {
+            activeRenderSurface?.release()
+            activeRenderSurface = surface
+            if (mVideoPlayer == null) {
+                val player = VideoPlayer(surface, 1920, 1080).apply {
+                    setOnVideoSizeChangedListener { w, h ->
+                        Log.i(TAG, "Video output size changed: ${w}x$h")
+                        runOnUiThread {
+                            mSurfaceView.setMeasure(w, h)
+                            syncSurfaceContentBounds()
+                        }
+                    }
+                    setOnFirstFrameRenderedListener {
+                        runOnUiThread {
+                            if (activeSource != DisplaySource.NONE) {
+                                hasReceivedFrame = true
+                                mWaitingOverlay.visibility = View.GONE
+                                updateReverseTouchUi()
+                                if (activeSource == DisplaySource.HUAWEI &&
+                                    miracastServer?.isWindowsSource != true &&
+                                    adbInputController == null
+                                ) {
+                                    val host = huaweiSourceHost ?: "192.168.49.1"
+                                    attachAdbController(host, adbPort, forceReconnect = true)
+                                    Log.i(TAG, "Pre-connected ADB input controller for Huawei source $host:$adbPort on first rendered frame")
+                                }
+                            }
+                        }
                     }
                 }
-                setOnFirstFrameRenderedListener {
-                    runOnUiThread {
-                        mWaitingOverlay.visibility = View.GONE
-                    }
+                mVideoPlayer = player
+                replayCachedCodecConfig(player)
+                val cacheStartsWithIdr = mVideoCacheList.firstOrNull()?.let { hasIdrSlice(it) } == true
+                if (!cacheStartsWithIdr) {
+                    replayCachedIdrKeyframe(player)
                 }
-            }
-            mVideoPlayer = player
-            replayCachedCodecConfig(player)
-            replayCachedIdrKeyframe(player)
-            synchronized(mVideoCacheList) {
                 while (!mVideoCacheList.isEmpty()) {
                     player.addPacker(mVideoCacheList.removeFirst())
                 }
+                player.start()
             }
-            player.start()
         }
     }
 
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        Log.i(TAG, "surfaceDestroyed: isFinishing=$isFinishing isRunning=$isRunning")
-        if (isFinishing || !isRunning) {
-            mVideoPlayer?.stopVideoPlay()
+    override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        Log.i(TAG, "onSurfaceTextureSizeChanged: ${width}x$height")
+        mSurfaceView.updateVideoTransform()
+    }
+
+    override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+        Log.i(TAG, "onSurfaceTextureDestroyed: isFinishing=$isFinishing isRunning=$isRunning")
+        val playerToStop: VideoPlayer?
+        val surfaceToRelease: Surface?
+        synchronized(videoLock) {
+            playerToStop = mVideoPlayer
             mVideoPlayer = null
+            surfaceToRelease = activeRenderSurface
+            activeRenderSurface = null
         }
+        hasReceivedFrame = false
+        adbTouchActive = false
+        uiUpdateHandler.removeCallbacks(adbLongPressRunnable)
+        playerToStop?.stopVideoPlay()
+        surfaceToRelease?.release()
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) {
+        // Frame presented directly via TextureView GPU layer
     }
 
     private fun updateQualityModeUi() {
@@ -1826,6 +1955,10 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
         adbPort = port
         val existing = adbInputController
         if (existing != null && existing.getTargetAddress() == "$host:$port") {
+            existing.onViewportChanged = {
+                syncSurfaceContentBounds()
+            }
+            syncSurfaceContentBounds()
             if (forceReconnect) {
                 existing.ensureConnectedAsync(force = true)
             }
@@ -1836,11 +1969,44 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
             onStateChanged = {
                 updateReverseTouchUi()
             }
+            onViewportChanged = {
+                syncSurfaceContentBounds()
+            }
         }
         adbInputController = controller
+        syncSurfaceContentBounds()
         updateReverseTouchUi()
         controller.ensureConnectedAsync(force = true)
         return controller
+    }
+
+    private fun syncSurfaceContentBounds() {
+        val controller = adbInputController
+        if (activeSource == DisplaySource.HUAWEI &&
+            controller != null &&
+            controller.hasExternalViewport &&
+            controller.sourceDisplayId == 0 &&
+            controller.viewportDeviceWidth > 0 &&
+            controller.viewportDeviceHeight > 0 &&
+            controller.viewportPhysicalRight > controller.viewportPhysicalLeft &&
+            controller.viewportPhysicalBottom > controller.viewportPhysicalTop
+        ) {
+            val dw = controller.viewportDeviceWidth.toFloat()
+            val dh = controller.viewportDeviceHeight.toFloat()
+            val l = controller.viewportPhysicalLeft / dw
+            val t = controller.viewportPhysicalTop / dh
+            val r = controller.viewportPhysicalRight / dw
+            val b = controller.viewportPhysicalBottom / dh
+            Log.i(
+                TAG,
+                "Sync surface content bounds from ADB viewport: " +
+                    "physical=[${controller.viewportPhysicalLeft},${controller.viewportPhysicalTop} - " +
+                    "${controller.viewportPhysicalRight},${controller.viewportPhysicalBottom}] / ${dw.toInt()}x${dh.toInt()}"
+            )
+            mSurfaceView.setContentBounds(l, t, r, b)
+        } else {
+            mSurfaceView.resetContentBounds()
+        }
     }
 
     private fun onReverseTouchButtonClick() {
@@ -2500,8 +2666,9 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     huaweiRejectedUntilMs = System.currentTimeMillis() + 10000L
                     activeSource = DisplaySource.MAC
                     hasReceivedFrame = true
+                    syncSurfaceContentBounds()
                     mWaitingOverlay.visibility = View.GONE
-                    val player = mVideoPlayer
+                    val player = synchronized(videoLock) { mVideoPlayer }
                     Log.i(TAG, "Switch to Mac confirmed: cachedConfig=${cachedCodecConfig != null} player=${player != null}")
                     // 彻底重置解码器并清除陈旧的断层数据
                     player?.reset()
@@ -2515,7 +2682,7 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 if (player != null) {
                                     player.addPacker(pkt)
                                 } else {
-                                    synchronized(mVideoCacheList) { mVideoCacheList.add(pkt) }
+                                    synchronized(videoLock) { cacheGopPacketLocked(pkt) }
                                 }
                                 feedPackets++
                             }
@@ -2563,8 +2730,9 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                     huaweiRejectedUntilMs = 0L
                     activeSource = DisplaySource.HUAWEI
-                    hasReceivedFrame = true
-                    mWaitingOverlay.visibility = View.GONE
+                    hasReceivedFrame = false
+                    clearVideoCaches()
+                    syncSurfaceContentBounds()
                     mVideoPlayer?.reset()
                     mTvAirPlayStatus.text = "正在显示: $huaweiDeviceName"
                     // 切换至华为设备时，立即重新建立 ADB 输入控制器连接
@@ -2620,6 +2788,8 @@ class AirPlayDisplayActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         mVideoPlayer?.stopVideoPlay()
         mVideoPlayer = null
+        activeRenderSurface?.release()
+        activeRenderSurface = null
 
         adbInputController?.disconnect()
         adbInputController = null

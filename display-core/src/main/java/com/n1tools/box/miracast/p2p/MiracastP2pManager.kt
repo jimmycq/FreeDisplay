@@ -19,7 +19,8 @@ class MiracastP2pManager(
     private val deviceName: String = "Free Display",
     private val onConnected: (String) -> Unit,
     private val onDisconnected: () -> Unit,
-    private val onDeviceNameDetected: ((String) -> Unit)? = null
+    private val onDeviceNameDetected: ((String) -> Unit)? = null,
+    private val onStaleGroupDetected: (() -> Unit)? = null
 ) {
 
     companion object {
@@ -39,11 +40,13 @@ class MiracastP2pManager(
 
     @Volatile
     private var isConnected = false
+    @Volatile
+    private var cleaningStaleGroup = false
     private var watcherThread: Thread? = null
 
     private val discoveryRunnable = object : Runnable {
         override fun run() {
-            if (isStarted && !isConnected) {
+            if (isStarted && !isConnected && !cleaningStaleGroup) {
                 triggerDiscovery()
                 handler.postDelayed(this, DISCOVERY_INTERVAL_MS)
             }
@@ -77,11 +80,83 @@ class MiracastP2pManager(
         // Start dynamic P2P interface watcher to assign 192.168.49.x immediately
         startInterfaceWatcher()
 
-        // Trigger P2P discovery immediately and periodically keep it alive
-        handler.removeCallbacks(discoveryRunnable)
-        handler.post(discoveryRunnable)
+        // Clean up any stale P2P group left over by a killed process before advertising
+        cleanupStaleGroupAndStartDiscovery()
 
         Log.i(TAG, "Miracast Wi-Fi P2P Primary Sink started as '$deviceName'")
+    }
+
+    private fun cleanupStaleGroupAndStartDiscovery() {
+        val manager = p2pManager
+        val channel = p2pChannel
+        if (manager == null || channel == null) {
+            handler.removeCallbacks(discoveryRunnable)
+            handler.post(discoveryRunnable)
+            return
+        }
+
+        cleaningStaleGroup = true
+        val fallbackRunnable = Runnable {
+            if (isStarted && cleaningStaleGroup) {
+                Log.w(TAG, "Stale P2P group check timed out; starting discovery")
+                cleaningStaleGroup = false
+                handler.removeCallbacks(discoveryRunnable)
+                handler.post(discoveryRunnable)
+            }
+        }
+        handler.postDelayed(fallbackRunnable, 1500L)
+
+        try {
+            manager.requestGroupInfo(channel) { group ->
+                handler.removeCallbacks(fallbackRunnable)
+                if (!isStarted) {
+                    cleaningStaleGroup = false
+                    return@requestGroupInfo
+                }
+                if (group != null) {
+                    Log.w(TAG, "Found stale P2P group '${group.networkName}' on startup; removing to force clean renegotiation")
+                    onStaleGroupDetected?.invoke()
+                    try {
+                        manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() {
+                                Log.i(TAG, "Stale P2P group removed successfully")
+                                cleaningStaleGroup = false
+                                if (isStarted && !isConnected) {
+                                    setWfdSinkInfo()
+                                    handler.removeCallbacks(discoveryRunnable)
+                                    handler.post(discoveryRunnable)
+                                }
+                            }
+
+                            override fun onFailure(reason: Int) {
+                                Log.w(TAG, "Failed to remove stale P2P group: $reason")
+                                cleaningStaleGroup = false
+                                if (isStarted && !isConnected) {
+                                    setWfdSinkInfo()
+                                    handler.removeCallbacks(discoveryRunnable)
+                                    handler.post(discoveryRunnable)
+                                }
+                            }
+                        })
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Exception removing stale P2P group", e)
+                        cleaningStaleGroup = false
+                        handler.removeCallbacks(discoveryRunnable)
+                        handler.post(discoveryRunnable)
+                    }
+                } else {
+                    cleaningStaleGroup = false
+                    handler.removeCallbacks(discoveryRunnable)
+                    handler.post(discoveryRunnable)
+                }
+            }
+        } catch (e: Exception) {
+            handler.removeCallbacks(fallbackRunnable)
+            cleaningStaleGroup = false
+            Log.w(TAG, "requestGroupInfo failed on startup", e)
+            handler.removeCallbacks(discoveryRunnable)
+            handler.post(discoveryRunnable)
+        }
     }
 
     private fun startInterfaceWatcher() {
@@ -208,6 +283,10 @@ class MiracastP2pManager(
                         val p2pInfo = intent.getParcelableExtra<WifiP2pInfo>(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
 
                         if (networkInfo?.isConnected == true && p2pInfo != null) {
+                            if (!isConnected && (isInitialStickyBroadcast || cleaningStaleGroup)) {
+                                Log.i(TAG, "Ignoring sticky/stale P2P connected broadcast during startup cleanup")
+                                return
+                            }
                             if (!isConnected) {
                                 isConnected = true
                                 handler.removeCallbacksAndMessages(null)
@@ -261,7 +340,7 @@ class MiracastP2pManager(
     }
 
     private fun triggerDiscovery() {
-        if (!isStarted || isConnected) return
+        if (!isStarted || isConnected || cleaningStaleGroup) return
         val manager = p2pManager ?: return
         val channel = p2pChannel ?: return
         setWfdSinkInfo()

@@ -15,7 +15,8 @@ class MpegTsReceiver(
     private val audioPlayerProvider: () -> MiracastAudioPlayer? = { null },
     private val isAudioEnabled: () -> Boolean = { false },
     private val isVideoAllowed: () -> Boolean = { true },
-    private val onFirstFrame: (() -> Unit)? = null
+    private val onFirstFrame: (() -> Unit)? = null,
+    private val onVideoPacket: ((NALPacket) -> Unit)? = null
 ) : Thread("MpegTsReceiverThread") {
 
     companion object {
@@ -240,7 +241,11 @@ class MpegTsReceiver(
                         length = nalLength
                         pts = System.nanoTime() / 1000
                     }
-                    videoPlayerProvider()?.addPacker(nalPacket)
+                    if (onVideoPacket != null) {
+                        onVideoPacket.invoke(nalPacket)
+                    } else {
+                        videoPlayerProvider()?.addPacker(nalPacket)
+                    }
                 }
             }
         }
